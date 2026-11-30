@@ -122,7 +122,11 @@ async function encrypt(block) {
   return new Uint8Array(out).slice(0, 16);
 }
 
-async function write(ch, bytes) {
+async function write(ch, bytes, reliable) {
+  // Acknowledged writes are slower but can't be silently dropped by the phone's queue.
+  if (reliable && ch.properties && ch.properties.write && ch.writeValueWithResponse) {
+    return ch.writeValueWithResponse(bytes);
+  }
   try {
     if (ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(bytes);
     else await ch.writeValue(bytes);
@@ -132,9 +136,9 @@ async function write(ch, bytes) {
     else throw e;
   }
 }
-async function sendCmd(arr) {
+async function sendCmd(arr, reliable) {
   const block = new Uint8Array(16); block.set(arr);
-  await write(cmdChar, await encrypt(block));
+  await write(cmdChar, await encrypt(block), reliable);
 }
 
 function hsv(h) { // h in [0,1), full saturation and value
@@ -177,19 +181,27 @@ function drawPreview() {
 }
 
 // "DOOD" graffiti packet: paints one light, mode 2 = solid (no animation).
-async function paintPixels(colors) {
-  for (let i = 0; i < colors.length; i++) {
-    const [r, g, b] = colors[i];
-    await sendCmd([0x0D, 0x44, 0x4F, 0x4F, 0x44, 0x01, i >> 8, i & 0xFF, 0x02, 0x64, r, g, b, 0x64]);
-    if (i % 10 === 0) status(`Painting light ${i + 1} of ${colors.length}…`);
-    await sleep(25);
+const dood = (i, [r, g, b], all = false) =>
+  sendCmd([0x0D, 0x44, 0x4F, 0x4F, 0x44, all ? 0 : 1, i >> 8, i & 0xFF, 0x02, 0x64, r, g, b, 0x64], true);
+
+async function paintPixels(colors, extra) {
+  const n = colors.length;
+  // Flood the whole string first (index = light count with byte 5 = 0 means "all")
+  // so the controller leaves its moving effect before individual lights are set.
+  await dood(n, colors[0], true);
+  await sleep(150);
+  // Paint a few positions past the end too, in case the controller's own light
+  // count is a little higher than the box says; extra positions are harmless.
+  const total = n + extra;
+  const colourAt = i => colors[i % n];
+  for (let i = 0; i < total; i++) {
+    await dood(i, colourAt(i));
+    if (i % 10 === 0) status(`Painting light ${Math.min(i + 1, n)} of ${n}…`);
+    await sleep(15);
   }
-  // The first few packets can arrive while the controller is still leaving its
-  // previous effect (they end up blinking), so paint those lights again.
-  for (let i = 0; i < Math.min(6, colors.length); i++) {
-    const [r, g, b] = colors[i];
-    await sendCmd([0x0D, 0x44, 0x4F, 0x4F, 0x44, 0x01, i >> 8, i & 0xFF, 0x02, 0x64, r, g, b, 0x64]);
-    await sleep(40);
+  // Repaint both ends once more; these are the ones that were left blinking.
+  for (const i of [0, 1, 2, 3, 4, 5, ...Array.from({ length: 6 + extra }, (_, k) => total - 1 - k)]) {
+    if (i >= 0) { await dood(i, colourAt(i)); await sleep(20); }
   }
 }
 
@@ -216,6 +228,35 @@ async function paintBulk(colors) {
   await sendCmd([0x08, 0x44, 0x54, 0x41, 0x52, 0x54, 0x43, 0x59, 0x01]);
 }
 
+// Lights the browser has already been allowed to use (Bluefy keeps these when
+// "allow future background connections" is on), so no picker is needed.
+async function rememberedDevice() {
+  if (!navigator.bluetooth.getDevices) return null;
+  try {
+    let saved = {}; try { saved = JSON.parse(localStorage.getItem("rl-device") || "{}"); } catch {}
+    const known = await navigator.bluetooth.getDevices();
+    return known.find(d => d.id === saved.id)
+        || known.find(d => /^(ISP|IDL|ULK)-/.test(d.name || "")) || null;
+  } catch { return null; }
+}
+
+async function pickDevice(showAll) {
+  const optionalServices = [SERVICE, ...EXTRA_SERVICES];
+  if (showAll) return navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices });
+  const filters = [{ namePrefix: "ISP-" }, { namePrefix: "IDL-" }, { namePrefix: "ULK-" }, { services: [SERVICE] }];
+  let saved = {}; try { saved = JSON.parse(localStorage.getItem("rl-device") || "{}"); } catch {}
+  if (saved.name) filters.unshift({ name: saved.name });
+  try {
+    // These controllers advertise manufacturer data with company id 0x5254 ("TR"),
+    // which works even when the phone doesn't see the advertised name.
+    return await navigator.bluetooth.requestDevice({
+      filters: [...filters, { manufacturerData: [{ companyIdentifier: 0x5254 }] }], optionalServices });
+  } catch (e) {
+    if (e && e.name === "TypeError") return navigator.bluetooth.requestDevice({ filters, optionalServices });
+    throw e;
+  }
+}
+
 // Common LED-controller services, so diagnostics can list what a device actually has.
 const EXTRA_SERVICES = ["ffe0", "ffd0", "ffd5", "ae00", "ffb0", "fee7", "1910", "ff00", "a950"]
   .map(x => `0000${x}-0000-1000-8000-00805f9b34fb`);
@@ -226,10 +267,8 @@ async function connect(showAll) {
     status(showAll
       ? "Pick your lights. Try any unnamed device or one with a name like ISP-, IDL-, LED, Light or SP…"
       : "Choose your lights in the list (name starts with ISP-, IDL- or ULK-)…");
-    device = await navigator.bluetooth.requestDevice(showAll
-      ? { acceptAllDevices: true, optionalServices: [SERVICE, ...EXTRA_SERVICES] }
-      : { filters: [{ namePrefix: "ISP-" }, { namePrefix: "IDL-" }, { namePrefix: "ULK-" }, { services: [SERVICE] }],
-          optionalServices: [SERVICE, ...EXTRA_SERVICES] });
+    device = (!showAll && await rememberedDevice()) || await pickDevice(showAll);
+    try { localStorage.setItem("rl-device", JSON.stringify({ id: device.id, name: device.name })); } catch {}
     device.addEventListener("gattserverdisconnected", () => { setConnected(false); status("Disconnected. Tap Connect to reconnect."); });
     step = "connecting to " + (device.name || "the device");
     status("Connecting…");
@@ -291,7 +330,7 @@ $("apply").onclick = () => run("Rainbow set! 🌈", async () => {
     status("Sending…");
     await paintBulk(colors);
   } else {
-    await paintPixels(colors);
+    await paintPixels(colors, 5);
   }
 });
 for (const id of ["count", "bright", "repeat", "pattern"]) $(id).addEventListener("input", drawPreview);
