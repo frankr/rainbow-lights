@@ -59,6 +59,7 @@
 
   <div class="card">
     <button class="primary" id="connect">Connect to lights</button>
+    <button class="secondary" id="connectAll">List is empty? Show all nearby devices</button>
     <div id="status">Close the iDeal LED app first. The lights only accept one connection at a time.</div>
   </div>
 
@@ -187,25 +188,49 @@ async function paintBulk(colors) {
   await sendCmd([0x08, 0x44, 0x54, 0x41, 0x52, 0x54, 0x43, 0x59, 0x01]);
 }
 
-async function connect() {
+// Common LED-controller services, so diagnostics can list what a device actually has.
+const EXTRA_SERVICES = [0xfff0, 0xffe0, 0xffd0, 0xffd5, 0xae00, 0xffb0, 0xfee7, 0x1910, 0xff00, 0xa950];
+
+async function connect(showAll) {
   try {
-    status("Choose your lights in the list (name starts with ISP-, IDL- or ULK-)…");
-    device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: "ISP-" }, { namePrefix: "IDL-" }, { namePrefix: "ULK-" }, { services: [SERVICE] }],
-      optionalServices: [SERVICE],
-    });
+    status(showAll
+      ? "Pick your lights. Try any unnamed device or one with a name like ISP-, IDL-, LED, Light or SP…"
+      : "Choose your lights in the list (name starts with ISP-, IDL- or ULK-)…");
+    device = await navigator.bluetooth.requestDevice(showAll
+      ? { acceptAllDevices: true, optionalServices: [SERVICE, ...EXTRA_SERVICES] }
+      : { filters: [{ namePrefix: "ISP-" }, { namePrefix: "IDL-" }, { namePrefix: "ULK-" }, { services: [SERVICE] }],
+          optionalServices: [SERVICE, ...EXTRA_SERVICES] });
     device.addEventListener("gattserverdisconnected", () => { setConnected(false); status("Disconnected. Tap Connect to reconnect."); });
     status("Connecting…");
     const server = await device.gatt.connect();
-    const svc = await server.getPrimaryService(SERVICE);
-    cmdChar = await svc.getCharacteristic(CMD_UUID);
+    let svc;
+    try { svc = await server.getPrimaryService(SERVICE); cmdChar = await svc.getCharacteristic(CMD_UUID); }
+    catch { return diagnose(server); }
     try { dataChar = await svc.getCharacteristic(DATA_UUID); } catch { dataChar = null; }
     setConnected(true);
     status(`Connected to ${device.name || "lights"}. Tap "Set rainbow".`);
   } catch (e) {
-    if (e.name === "NotFoundError") status("No lights chosen. Make sure they're plugged in and the iDeal LED app is closed, then try again.", true);
+    if (e.name === "NotFoundError") status(showAll
+      ? "Nothing chosen. Check the lights are plugged in and Bluetooth is on."
+      : "No lights found. Fully close the iDeal LED app (swipe it away), then try again, or tap \"Show all nearby devices\".", true);
     else status("Couldn't connect: " + e.message, true);
   }
+}
+
+// The device isn't speaking the known protocol: show what it does have, so it can be added.
+async function diagnose(server) {
+  const lines = [`"${device.name || "unnamed"}" doesn't use the iDeal LED commands this page knows.`, "Send this to whoever is helping you:"];
+  try {
+    for (const s of await server.getPrimaryServices()) {
+      lines.push("service " + s.uuid);
+      try { for (const c of await s.getCharacteristics()) {
+        const p = Object.entries(c.properties).filter(([, v]) => v === true).map(([k]) => k).join(",");
+        lines.push("  char " + c.uuid + " [" + p + "]");
+      } } catch {}
+    }
+  } catch (e) { lines.push("(couldn't list services: " + e.message + ")"); }
+  server.disconnect();
+  status(lines.join("\n"), true);
 }
 
 function setConnected(on) {
@@ -220,7 +245,9 @@ async function run(label, fn) {
   finally { busy = false; }
 }
 
-$("connect").onclick = connect;
+$("connect").onclick = () => connect(false);
+$("connectAll").onclick = () => connect(true);
+$("status").style.userSelect = "text";
 $("on").onclick  = () => run("Lights on.",  () => sendCmd([0x05, 0x54, 0x55, 0x52, 0x4E, 0x01]));
 $("off").onclick = () => run("Lights off.", () => sendCmd([0x05, 0x54, 0x55, 0x52, 0x4E, 0x00]));
 $("apply").onclick = () => run("Rainbow set! 🌈", async () => {
@@ -242,7 +269,7 @@ document.addEventListener("change", () => { try {
   localStorage.setItem("rl-settings", JSON.stringify(Object.fromEntries(["count","bright","repeat","method"].map(k => [k, $(k).value]))));
 } catch {} });
 
-if (!navigator.bluetooth) { $("unsupported").hidden = false; $("connect").disabled = true; }
+if (!navigator.bluetooth) { $("unsupported").hidden = false; $("connect").disabled = true; $("connectAll").disabled = true; }
 drawPreview();
 </script>
 </body>
