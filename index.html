@@ -189,9 +189,11 @@ async function paintBulk(colors) {
 }
 
 // Common LED-controller services, so diagnostics can list what a device actually has.
-const EXTRA_SERVICES = [0xfff0, 0xffe0, 0xffd0, 0xffd5, 0xae00, 0xffb0, 0xfee7, 0x1910, 0xff00, 0xa950];
+const EXTRA_SERVICES = ["ffe0", "ffd0", "ffd5", "ae00", "ffb0", "fee7", "1910", "ff00", "a950"]
+  .map(x => `0000${x}-0000-1000-8000-00805f9b34fb`);
 
 async function connect(showAll) {
+  let step = "opening the device list";
   try {
     status(showAll
       ? "Pick your lights. Try any unnamed device or one with a name like ISP-, IDL-, LED, Light or SP…"
@@ -201,8 +203,10 @@ async function connect(showAll) {
       : { filters: [{ namePrefix: "ISP-" }, { namePrefix: "IDL-" }, { namePrefix: "ULK-" }, { services: [SERVICE] }],
           optionalServices: [SERVICE, ...EXTRA_SERVICES] });
     device.addEventListener("gattserverdisconnected", () => { setConnected(false); status("Disconnected. Tap Connect to reconnect."); });
+    step = "connecting to " + (device.name || "the device");
     status("Connecting…");
     const server = await device.gatt.connect();
+    step = "reading the device's services";
     let svc;
     try { svc = await server.getPrimaryService(SERVICE); cmdChar = await svc.getCharacteristic(CMD_UUID); }
     catch { return diagnose(server); }
@@ -210,10 +214,11 @@ async function connect(showAll) {
     setConnected(true);
     status(`Connected to ${device.name || "lights"}. Tap "Set rainbow".`);
   } catch (e) {
-    if (e.name === "NotFoundError") status(showAll
+    const why = (e && (e.message || e.name)) || String(e);
+    if (e && e.name === "NotFoundError" || /cancel/i.test(why)) status(showAll
       ? "Nothing chosen. Check the lights are plugged in and Bluetooth is on."
       : "No lights found. Fully close the iDeal LED app (swipe it away), then try again, or tap \"Show all nearby devices\".", true);
-    else status("Couldn't connect: " + e.message, true);
+    else status(`Couldn't connect while ${step}: ${why}`, true);
   }
 }
 
