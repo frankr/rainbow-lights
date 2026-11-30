@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Rainbow Lights</title>
+<style>
+  :root {
+    --bg: #14161c; --card: #1e2129; --text: #f1f2f5; --muted: #9aa0ad;
+    --accent: #19e3b5; --border: #2c303a; --danger: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    padding: 20px 16px 40px;
+  }
+  main { max-width: 480px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  .preview { display: flex; gap: 2px; height: 26px; border-radius: 8px; overflow: hidden; margin-top: 4px; }
+  .preview span { flex: 1; }
+  label { display: block; font-size: 14px; color: var(--muted); margin: 12px 0 6px; }
+  label:first-child { margin-top: 0; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row output { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  input[type=number], select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; font-size: 16px;
+  }
+  button {
+    width: 100%; border: 0; border-radius: 999px; padding: 14px; font-size: 17px; font-weight: 600;
+    cursor: pointer; margin-top: 10px;
+  }
+  .primary { background: linear-gradient(90deg, #19f5c0, #00b3c7); color: #08201c; }
+  .secondary { background: var(--border); color: var(--text); }
+  button:disabled { opacity: .45; cursor: default; }
+  .pair { display: flex; gap: 10px; }
+  .pair button { flex: 1; }
+  #status { font-size: 14px; color: var(--muted); min-height: 20px; margin-top: 8px; white-space: pre-wrap; }
+  #status.err { color: var(--danger); }
+  .warn { font-size: 14px; color: var(--muted); }
+  .warn b { color: var(--text); }
+  details { margin-top: 10px; font-size: 14px; color: var(--muted); }
+  details summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rainbow Lights</h1>
+  <p class="sub">Sets iDeal LED fairy lights to a still rainbow.</p>
+
+  <div class="card warn" id="unsupported" hidden>
+    <b>This browser can't use Bluetooth.</b><br>
+    On iPhone, open this page in the free <b>Bluefy</b> browser. On Android or a computer, use <b>Chrome</b> or <b>Edge</b>.
+  </div>
+
+  <div class="card">
+    <button class="primary" id="connect">Connect to lights</button>
+    <div id="status">Close the iDeal LED app first. The lights only accept one connection at a time.</div>
+  </div>
+
+  <div class="card">
+    <label>Preview</label>
+    <div class="preview" id="preview"></div>
+
+    <label for="count">Number of lights</label>
+    <input type="number" id="count" min="1" max="1000" value="100" inputmode="numeric">
+
+    <label for="bright">Brightness</label>
+    <div class="row"><input type="range" id="bright" min="5" max="100" value="60"><output id="brightOut">60%</output></div>
+
+    <label for="repeat">Rainbows along the string</label>
+    <div class="row"><input type="range" id="repeat" min="1" max="10" value="1"><output id="repeatOut">1</output></div>
+
+    <label for="method">Sending method</label>
+    <select id="method">
+      <option value="pixel">One light at a time (reliable, a few seconds)</option>
+      <option value="bulk">All at once (fast, may not work on every model)</option>
+    </select>
+
+    <button class="primary" id="apply" disabled>Set rainbow</button>
+    <div class="pair">
+      <button class="secondary" id="on" disabled>Turn on</button>
+      <button class="secondary" id="off" disabled>Turn off</button>
+    </div>
+
+    <details>
+      <summary>Nothing happened?</summary>
+      <p>Try the other sending method. If only some of the string changes, set "Number of lights" to match the box (50, 100 or 150).
+      If the colours are in the wrong order, the lights may need a different IC type in the app; leave it on what worked before.</p>
+    </details>
+  </div>
+</main>
+
+<script>
+// Protocol from the open-source reverse engineering at github.com/8none1/idealLED (MIT).
+const SERVICE   = "0000fff0-0000-1000-8000-00805f9b34fb";
+const CMD_UUID  = "d44bc439-abfd-45a2-b575-925416129600"; // encrypted 16-byte commands
+const DATA_UUID = "d44bc439-abfd-45a2-b575-92541612960a"; // unencrypted bulk colour data
+const KEY = new Uint8Array([0x34,0x52,0x2A,0x5B,0x7A,0x6E,0x49,0x2C,0x08,0x09,0x0A,0x9D,0x8D,0x2A,0x23,0xF8]);
+
+const $ = id => document.getElementById(id);
+const status = (msg, err) => { $("status").textContent = msg; $("status").className = err ? "err" : ""; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+let device, cmdChar, dataChar, aesKey, busy = false;
+
+// AES-128-ECB of one block = first block of AES-CBC with a zero IV (WebCrypto has no ECB).
+async function encrypt(block) {
+  if (!aesKey) aesKey = await crypto.subtle.importKey("raw", KEY, "AES-CBC", false, ["encrypt"]);
+  const out = await crypto.subtle.encrypt({ name: "AES-CBC", iv: new Uint8Array(16) }, aesKey, block);
+  return new Uint8Array(out).slice(0, 16);
+}
+
+async function write(ch, bytes) {
+  try {
+    if (ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(bytes);
+    else await ch.writeValue(bytes);
+  } catch (e) {
+    // Long or unacknowledged writes can fail on some phones; retry with response.
+    if (ch.writeValueWithResponse) await ch.writeValueWithResponse(bytes);
+    else throw e;
+  }
+}
+async function sendCmd(arr) {
+  const block = new Uint8Array(16); block.set(arr);
+  await write(cmdChar, await encrypt(block));
+}
+
+function hsv(h) { // h in [0,1), full saturation and value
+  const i = Math.floor(h * 6), f = h * 6 - i, q = 1 - f;
+  const [r, g, b] = [[1,f,0],[q,1,0],[0,1,f],[0,q,1],[f,0,1],[1,0,q]][i % 6];
+  return [r, g, b];
+}
+function rainbow(n, repeats, brightness) {
+  const scale = 255 * brightness / 100;
+  return Array.from({ length: n }, (_, i) => hsv(((i * repeats) / n) % 1).map(c => Math.round(c * scale)));
+}
+
+function settings() {
+  const n = Math.max(1, Math.min(1000, parseInt($("count").value, 10) || 100));
+  return { n, bright: +$("bright").value, repeats: +$("repeat").value };
+}
+function drawPreview() {
+  const { n, repeats } = settings();
+  $("brightOut").textContent = $("bright").value + "%";
+  $("repeatOut").textContent = $("repeat").value;
+  const shown = Math.min(n, 150);
+  $("preview").replaceChildren(...rainbow(shown, repeats, 100).map(([r, g, b]) => {
+    const s = document.createElement("span"); s.style.background = `rgb(${r},${g},${b})`; return s;
+  }));
+}
+
+// "DOOD" graffiti packet: paints one light, mode 2 = solid (no animation).
+async function paintPixels(colors) {
+  for (let i = 0; i < colors.length; i++) {
+    const [r, g, b] = colors[i];
+    await sendCmd([0x0D, 0x44, 0x4F, 0x4F, 0x44, 0x01, i >> 8, i & 0xFF, 0x02, 0x64, r, g, b, 0x64]);
+    if (i % 10 === 0) status(`Painting light ${i + 1} of ${colors.length}…`);
+    await sleep(25);
+  }
+}
+
+// "DOOT" bulk paint: up to 14 seven-byte instructions per data packet, then DOOTCP + DTARTCY.
+async function paintBulk(colors) {
+  const runs = [];
+  for (const c of colors) {
+    const last = runs[runs.length - 1];
+    if (last && last.n < 255 && last.c.every((v, k) => v === c[k])) last.n++;
+    else runs.push({ n: 1, c });
+  }
+  const packets = [];
+  for (let p = 0; p * 14 < runs.length; p++) {
+    const bytes = [0, p];
+    for (const { n, c } of runs.slice(p * 14, p * 14 + 14)) bytes.push(0, n, c[0], c[1], c[2], 0x02, 0x64);
+    bytes[0] = bytes.length - 1;
+    packets.push(new Uint8Array(bytes));
+  }
+  await sendCmd([0x04, 0x44, 0x4F, 0x4F, 0x54, packets.length]);
+  await sleep(50);
+  for (const pk of packets) { await write(dataChar, pk); await sleep(50); }
+  await sendCmd([0x06, 0x44, 0x4F, 0x4F, 0x54, 0x43, 0x50]);
+  await sleep(50);
+  await sendCmd([0x08, 0x44, 0x54, 0x41, 0x52, 0x54, 0x43, 0x59, 0x01]);
+}
+
+async function connect() {
+  try {
+    status("Choose your lights in the list (name starts with ISP-, IDL- or ULK-)…");
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "ISP-" }, { namePrefix: "IDL-" }, { namePrefix: "ULK-" }, { services: [SERVICE] }],
+      optionalServices: [SERVICE],
+    });
+    device.addEventListener("gattserverdisconnected", () => { setConnected(false); status("Disconnected. Tap Connect to reconnect."); });
+    status("Connecting…");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    cmdChar = await svc.getCharacteristic(CMD_UUID);
+    try { dataChar = await svc.getCharacteristic(DATA_UUID); } catch { dataChar = null; }
+    setConnected(true);
+    status(`Connected to ${device.name || "lights"}. Tap "Set rainbow".`);
+  } catch (e) {
+    if (e.name === "NotFoundError") status("No lights chosen. Make sure they're plugged in and the iDeal LED app is closed, then try again.", true);
+    else status("Couldn't connect: " + e.message, true);
+  }
+}
+
+function setConnected(on) {
+  for (const id of ["apply", "on", "off"]) $(id).disabled = !on;
+  $("connect").textContent = on ? "Connected ✓" : "Connect to lights";
+}
+
+async function run(label, fn) {
+  if (busy) return; busy = true;
+  try { await fn(); status(label); }
+  catch (e) { status("Something went wrong: " + e.message, true); }
+  finally { busy = false; }
+}
+
+$("connect").onclick = connect;
+$("on").onclick  = () => run("Lights on.",  () => sendCmd([0x05, 0x54, 0x55, 0x52, 0x4E, 0x01]));
+$("off").onclick = () => run("Lights off.", () => sendCmd([0x05, 0x54, 0x55, 0x52, 0x4E, 0x00]));
+$("apply").onclick = () => run("Rainbow set! 🌈", async () => {
+  const { n, bright, repeats } = settings();
+  const colors = rainbow(n, repeats, bright);
+  if ($("method").value === "bulk") {
+    if (!dataChar) throw new Error("these lights don't support the fast method. Use \"One light at a time\".");
+    status("Sending…");
+    await paintBulk(colors);
+  } else {
+    await paintPixels(colors);
+  }
+});
+for (const id of ["count", "bright", "repeat"]) $(id).addEventListener("input", drawPreview);
+
+try { const m = localStorage.getItem("rl-settings"); if (m) { const s = JSON.parse(m);
+  for (const k of ["count", "bright", "repeat", "method"]) if (s[k] != null) $(k).value = s[k]; } } catch {}
+document.addEventListener("change", () => { try {
+  localStorage.setItem("rl-settings", JSON.stringify(Object.fromEntries(["count","bright","repeat","method"].map(k => [k, $(k).value]))));
+} catch {} });
+
+if (!navigator.bluetooth) { $("unsupported").hidden = false; $("connect").disabled = true; }
+drawPreview();
+</script>
+</body>
+</html>
