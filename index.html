@@ -50,7 +50,7 @@
 <body>
 <main>
   <h1>Rainbow Lights</h1>
-  <p class="sub">Sets iDeal LED fairy lights to a still rainbow.</p>
+  <p class="sub">Sets iDeal LED fairy lights to still rainbow colours.</p>
 
   <div class="card warn" id="unsupported" hidden>
     <b>This browser can't use Bluetooth.</b><br>
@@ -67,14 +67,20 @@
     <label>Preview</label>
     <div class="preview" id="preview"></div>
 
+    <label for="pattern">Pattern</label>
+    <select id="pattern">
+      <option value="multi">Multicolour: each light a different colour</option>
+      <option value="smooth">Smooth rainbow: colours blend along the string</option>
+    </select>
+
     <label for="count">Number of lights</label>
     <input type="number" id="count" min="1" max="1000" value="100" inputmode="numeric">
 
     <label for="bright">Brightness</label>
     <div class="row"><input type="range" id="bright" min="5" max="100" value="60"><output id="brightOut">60%</output></div>
 
-    <label for="repeat">Rainbows along the string</label>
-    <div class="row"><input type="range" id="repeat" min="1" max="10" value="1"><output id="repeatOut">1</output></div>
+    <div id="repeatWrap"><label for="repeat">Rainbows along the string</label>
+    <div class="row"><input type="range" id="repeat" min="1" max="10" value="1"><output id="repeatOut">1</output></div></div>
 
     <label for="method">Sending method</label>
     <select id="method">
@@ -141,6 +147,19 @@ function rainbow(n, repeats, brightness) {
   return Array.from({ length: n }, (_, i) => hsv(((i * repeats) / n) % 1).map(c => Math.round(c * scale)));
 }
 
+// Classic multicolour fairy-light sequence; neighbouring bulbs always differ.
+const PALETTE = [
+  [255, 0, 0], [255, 70, 0], [255, 170, 0], [0, 255, 0], [0, 220, 255],
+  [0, 0, 255], [140, 0, 255], [255, 0, 140], [255, 190, 120],
+];
+function multicolour(n, brightness) {
+  const k = brightness / 100;
+  return Array.from({ length: n }, (_, i) => PALETTE[i % PALETTE.length].map(c => Math.round(c * k)));
+}
+function buildColors(n, repeats, brightness) {
+  return $("pattern").value === "multi" ? multicolour(n, brightness) : rainbow(n, repeats, brightness);
+}
+
 function settings() {
   const n = Math.max(1, Math.min(1000, parseInt($("count").value, 10) || 100));
   return { n, bright: +$("bright").value, repeats: +$("repeat").value };
@@ -149,8 +168,10 @@ function drawPreview() {
   const { n, repeats } = settings();
   $("brightOut").textContent = $("bright").value + "%";
   $("repeatOut").textContent = $("repeat").value;
-  const shown = Math.min(n, 150);
-  $("preview").replaceChildren(...rainbow(shown, repeats, 100).map(([r, g, b]) => {
+  const multi = $("pattern").value === "multi";
+  $("repeatWrap").hidden = multi;
+  const shown = multi ? Math.min(n, 36) : Math.min(n, 150);
+  $("preview").replaceChildren(...buildColors(shown, repeats, 100).map(([r, g, b]) => {
     const s = document.createElement("span"); s.style.background = `rgb(${r},${g},${b})`; return s;
   }));
 }
@@ -162,6 +183,13 @@ async function paintPixels(colors) {
     await sendCmd([0x0D, 0x44, 0x4F, 0x4F, 0x44, 0x01, i >> 8, i & 0xFF, 0x02, 0x64, r, g, b, 0x64]);
     if (i % 10 === 0) status(`Painting light ${i + 1} of ${colors.length}…`);
     await sleep(25);
+  }
+  // The first few packets can arrive while the controller is still leaving its
+  // previous effect (they end up blinking), so paint those lights again.
+  for (let i = 0; i < Math.min(6, colors.length); i++) {
+    const [r, g, b] = colors[i];
+    await sendCmd([0x0D, 0x44, 0x4F, 0x4F, 0x44, 0x01, i >> 8, i & 0xFF, 0x02, 0x64, r, g, b, 0x64]);
+    await sleep(40);
   }
 }
 
@@ -257,7 +285,7 @@ $("on").onclick  = () => run("Lights on.",  () => sendCmd([0x05, 0x54, 0x55, 0x5
 $("off").onclick = () => run("Lights off.", () => sendCmd([0x05, 0x54, 0x55, 0x52, 0x4E, 0x00]));
 $("apply").onclick = () => run("Rainbow set! 🌈", async () => {
   const { n, bright, repeats } = settings();
-  const colors = rainbow(n, repeats, bright);
+  const colors = buildColors(n, repeats, bright);
   if ($("method").value === "bulk") {
     if (!dataChar) throw new Error("these lights don't support the fast method. Use \"One light at a time\".");
     status("Sending…");
@@ -266,12 +294,12 @@ $("apply").onclick = () => run("Rainbow set! 🌈", async () => {
     await paintPixels(colors);
   }
 });
-for (const id of ["count", "bright", "repeat"]) $(id).addEventListener("input", drawPreview);
+for (const id of ["count", "bright", "repeat", "pattern"]) $(id).addEventListener("input", drawPreview);
 
 try { const m = localStorage.getItem("rl-settings"); if (m) { const s = JSON.parse(m);
-  for (const k of ["count", "bright", "repeat", "method"]) if (s[k] != null) $(k).value = s[k]; } } catch {}
+  for (const k of ["count", "bright", "repeat", "method", "pattern"]) if (s[k] != null) $(k).value = s[k]; } } catch {}
 document.addEventListener("change", () => { try {
-  localStorage.setItem("rl-settings", JSON.stringify(Object.fromEntries(["count","bright","repeat","method"].map(k => [k, $(k).value]))));
+  localStorage.setItem("rl-settings", JSON.stringify(Object.fromEntries(["count","bright","repeat","method","pattern"].map(k => [k, $(k).value]))));
 } catch {} });
 
 if (!navigator.bluetooth) { $("unsupported").hidden = false; $("connect").disabled = true; $("connectAll").disabled = true; }
